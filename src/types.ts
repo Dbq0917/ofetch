@@ -66,6 +66,15 @@ export interface FetchOptions<R extends ResponseType = ResponseType, T = any>
   /** Delay between retries in milliseconds. */
   retryDelay?: number | ((context: FetchContext<T, R>) => number);
 
+  /** Maximum delay between retries in milliseconds. Default is 30000. */
+  retryDelayMax?: number;
+
+  /** Alias of `retryDelayMax`. */
+  maxRetryDelay?: number;
+
+  /** Alias of `retryDelayMax` for waits requested by `Retry-After`. */
+  retryAfterMax?: number;
+
   /** Default is [408, 409, 425, 429, 500, 502, 503, 504] */
   retryStatusCodes?: number[];
 }
@@ -84,7 +93,7 @@ export interface CreateFetchOptions {
 
 export type GlobalOptions = Pick<
   FetchOptions,
-  "timeout" | "retry" | "retryDelay"
+  "timeout" | "retry" | "retryDelay" | "retryDelayMax"
 >;
 
 // --------------------------

@@ -118,6 +118,8 @@ The default for `retry` is `1` retry, except for `POST`, `PUT`, `PATCH`, and `DE
 
 The default for `retryDelay` is `0` ms.
 
+When a retryable response includes a `Retry-After` header, its delay (seconds or HTTP date) takes precedence over `retryDelay`. Waits are capped at 30 seconds by default; use `retryDelayMax` to change the cap.
+
 ```ts
 await ofetch("http://google.com/404", {
   retry: 3,
