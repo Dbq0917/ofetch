@@ -16,6 +16,7 @@ import type {
   $Fetch,
   FetchRequest,
   FetchOptions,
+  ResolvedFetchOptions,
 } from "./types.ts";
 
 // https://developer.mozilla.org/en-US/docs/Web/HTTP/Status
@@ -33,53 +34,130 @@ const retryStatusCodes = new Set([
 // https://developer.mozilla.org/en-US/docs/Web/API/Response/body
 const nullBodyResponses = new Set([101, 204, 205, 304]);
 
+function createTimeoutError(): DOMException {
+  return new DOMException(
+    "The operation was aborted due to timeout",
+    "TimeoutError"
+  );
+}
+
+function createAbortError(): DOMException {
+  return new DOMException("This operation was aborted", "AbortError");
+}
+
+function resolveRetryCount(options: ResolvedFetchOptions): number {
+  if (options.retry === false) {
+    return 0;
+  }
+  if (typeof options.retry === "number") {
+    return options.retry;
+  }
+  return isPayloadMethod(options.method) ? 0 : 1;
+}
+
+function isRetryableStatusCode(
+  context: FetchContext,
+  statusCode: number
+): boolean {
+  return Array.isArray(context.options.retryStatusCodes)
+    ? context.options.retryStatusCodes.includes(statusCode)
+    : retryStatusCodes.has(statusCode);
+}
+
+function isUserAbort(context: FetchContext): boolean {
+  if (context.userSignal?.aborted) {
+    return true;
+  }
+  if (context.error?.name !== "AbortError") {
+    return false;
+  }
+  return !context.timeoutSignal?.aborted && !context.options.timeout;
+}
+
+function resolveAttemptSignal(
+  userSignal: AbortSignal | undefined,
+  timeoutSignal: AbortSignal | undefined
+): AbortSignal | undefined {
+  if (timeoutSignal) {
+    return userSignal
+      ? AbortSignal.any([timeoutSignal, userSignal])
+      : timeoutSignal;
+  }
+  return userSignal;
+}
+
+function waitForRetryDelay(
+  delay: number,
+  signal: AbortSignal | undefined
+): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? createAbortError());
+  }
+  if (delay <= 0) {
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? createAbortError());
+    };
+
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delay);
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function releaseRetryResponse(context: FetchContext): Promise<void> {
+  const response = context.response;
+  if (response?.body && !response.bodyUsed && !response.body.locked) {
+    await response.body.cancel().catch(() => undefined);
+  }
+}
+
 export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
   const { fetch = globalThis.fetch } = globalOptions;
 
   async function onError(context: FetchContext): Promise<FetchResponse<any>> {
-    // Is Abort
-    // If it is an active abort, it will not retry automatically.
-    // https://developer.mozilla.org/en-US/docs/Web/API/DOMException#error_names
-    const isAbort =
-      (context.error &&
-        context.error.name === "AbortError" &&
-        !context.options.timeout) ||
-      false;
-    // Retry
-    if (context.options.retry !== false && !isAbort) {
-      let retries;
-      if (typeof context.options.retry === "number") {
-        retries = context.options.retry;
-      } else {
-        retries = isPayloadMethod(context.options.method) ? 0 : 1;
+    const retries = resolveRetryCount(context.options);
+    const responseCode = context.response?.status || 500;
+    const shouldRetry =
+      retries > 0 &&
+      !isUserAbort(context) &&
+      isRetryableStatusCode(context, responseCode);
+
+    if (shouldRetry) {
+      const retryDelay =
+        typeof context.options.retryDelay === "function"
+          ? context.options.retryDelay(context)
+          : context.options.retryDelay || 0;
+
+      await releaseRetryResponse(context);
+
+      try {
+        await waitForRetryDelay(retryDelay, context.userSignal);
+      } catch (abortError) {
+        context.error = abortError as Error;
+        context.response = undefined;
+        const abortFetchError = createFetchError(context);
+        if (Error.captureStackTrace) {
+          Error.captureStackTrace(abortFetchError, $fetchRaw);
+        }
+        throw abortFetchError;
       }
 
-      const responseCode = (context.response && context.response.status) || 500;
-      if (
-        retries > 0 &&
-        (Array.isArray(context.options.retryStatusCodes)
-          ? context.options.retryStatusCodes.includes(responseCode)
-          : retryStatusCodes.has(responseCode))
-      ) {
-        const retryDelay =
-          typeof context.options.retryDelay === "function"
-            ? context.options.retryDelay(context)
-            : context.options.retryDelay || 0;
-        if (retryDelay > 0) {
-          await new Promise((resolve) => setTimeout(resolve, retryDelay));
-        }
-        // Timeout
-        return $fetchRaw(context.request, {
-          ...context.options,
-          retry: retries - 1,
-        });
-      }
+      return $fetchRaw(context.request, {
+        ...context.options,
+        retry: retries - 1,
+      });
     }
 
-    // Throw normalized error
     const error = createFetchError(context);
 
-    // Only available on V8 based runtimes (https://v8.dev/docs/stack-trace-api)
     if (Error.captureStackTrace) {
       Error.captureStackTrace(error, $fetchRaw);
     }
@@ -100,7 +178,10 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
       ),
       response: undefined,
       error: undefined,
+      userSignal: undefined,
+      timeoutSignal: undefined,
     };
+    context.userSignal = context.options.signal ?? undefined;
 
     // Uppercase method name
     if (context.options.method) {
@@ -166,24 +247,42 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
       }
     }
 
-    let abortTimeout: NodeJS.Timeout | undefined;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 
     if (context.options.timeout) {
-      context.options.signal = context.options.signal
-        ? AbortSignal.any([
-            AbortSignal.timeout(context.options.timeout),
-            context.options.signal,
-          ])
-        : AbortSignal.timeout(context.options.timeout);
+      const timeoutController = new AbortController();
+      context.timeoutSignal = timeoutController.signal;
+      timeoutTimer = setTimeout(() => {
+        timeoutController.abort(createTimeoutError());
+      }, context.options.timeout);
     }
 
+    const attemptSignal = resolveAttemptSignal(
+      context.userSignal,
+      context.timeoutSignal
+    );
+
+    const fetchOptions: RequestInit = {
+      ...context.options,
+    } as RequestInit;
+    if (attemptSignal) {
+      fetchOptions.signal = attemptSignal;
+    } else {
+      delete fetchOptions.signal;
+    }
+
+    let response: FetchResponse<any>;
     try {
-      context.response = await fetch(
+      response = (await fetch(
         context.request,
-        context.options as RequestInit
-      );
+        fetchOptions
+      )) as FetchResponse<any>;
     } catch (error) {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+      }
       context.error = error as Error;
+      context.response = undefined;
       if (context.options.onRequestError) {
         await callHooks(
           context as FetchContext & { error: Error },
@@ -191,19 +290,21 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
         );
       }
       return await onError(context);
-    } finally {
-      if (abortTimeout) {
-        clearTimeout(abortTimeout);
-      }
     }
 
+    if (timeoutTimer) {
+      clearTimeout(timeoutTimer);
+    }
+
+    context.response = response;
+
     const hasBody =
-      (context.response.body ||
+      (response.body ||
         // https://github.com/unjs/ofetch/issues/324
         // https://github.com/unjs/ofetch/issues/294
         // https://github.com/JakeChampion/fetch/issues/1454
-        (context.response as any)._bodyInit) &&
-      !nullBodyResponses.has(context.response.status) &&
+        (response as any)._bodyInit) &&
+      !nullBodyResponses.has(response.status) &&
       context.options.method !== "HEAD";
     if (hasBody) {
       const responseType =
@@ -214,20 +315,19 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
 
       switch (responseType) {
         case "json": {
-          const data = await context.response.text();
+          const data = await response.text();
           if (data) {
             const parseFunction = context.options.parseResponse || JSON.parse;
-            context.response._data = parseFunction(data);
+            response._data = parseFunction(data);
           }
           break;
         }
         case "stream": {
-          context.response._data =
-            context.response.body || (context.response as any)._bodyInit; // (see refs above)
+          response._data = response.body || (response as any)._bodyInit; // (see refs above)
           break;
         }
         default: {
-          context.response._data = await context.response[responseType]();
+          response._data = await response[responseType]();
         }
       }
     }
@@ -241,8 +341,8 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
 
     if (
       !context.options.ignoreResponseError &&
-      context.response.status >= 400 &&
-      context.response.status < 600
+      response.status >= 400 &&
+      response.status < 600
     ) {
       if (context.options.onResponseError) {
         await callHooks(
@@ -253,7 +353,7 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
       return await onError(context);
     }
 
-    return context.response;
+    return response;
   };
 
   const $fetch = async function $fetch(request, options) {

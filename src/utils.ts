@@ -109,12 +109,18 @@ export function resolveFetchOptions<
     };
   }
 
+  const signal =
+    input?.signal ??
+    defaults?.signal ??
+    (request instanceof Request ? request.signal : undefined);
+
   return {
     ...defaults,
     ...input,
     query,
     params: query,
     headers,
+    ...(signal ? { signal } : {}),
   };
 }
 

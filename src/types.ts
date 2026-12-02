@@ -96,6 +96,8 @@ export interface FetchContext<T = any, R extends ResponseType = ResponseType> {
   options: ResolvedFetchOptions<R>;
   response?: FetchResponse<T>;
   error?: Error;
+  userSignal?: AbortSignal;
+  timeoutSignal?: AbortSignal;
 }
 
 type MaybePromise<T> = T | Promise<T>;
