@@ -1,3 +1,9 @@
+import type {
+  BackoffOptions,
+  CoordinatorOptions,
+  RequestCoordinator,
+} from "./coordination/index.ts";
+
 // --------------------------
 // $fetch API
 // --------------------------
@@ -68,6 +74,40 @@ export interface FetchOptions<R extends ResponseType = ResponseType, T = any>
 
   /** Default is [408, 409, 425, 429, 500, 502, 503, 504] */
   retryStatusCodes?: number[];
+
+  /**
+   * Shared coordinator providing single-flight dedupe, crash-safe cross-tab
+   * locks, persistent backoff steps and jittered exponential retry delays.
+   * Reuse one instance across requests to benefit from coordination.
+   */
+  coordinator?: RequestCoordinator;
+
+  /**
+   * Merge identical concurrent requests into a single network call. Requires
+   * a `coordinator`. Opt-in; safe methods (GET/HEAD/OPTIONS) dedupe by default.
+   */
+  dedupe?: boolean;
+
+  /** HTTP methods allowed to dedupe. Defaults to GET/HEAD/OPTIONS. */
+  dedupeMethods?: string[];
+
+  /**
+   * Reuse a successful response for identical followers (also across tabs)
+   * for this many milliseconds. 0 keeps in-flight dedupe only.
+   */
+  cacheTtlMs?: number;
+
+  /**
+   * Jittered exponential backoff settings for retries. Ignored when an
+   * explicit `retryDelay` is provided. Requires a `coordinator`.
+   */
+  backoff?: BackoffOptions;
+
+  /**
+   * @internal Current attempt number, propagated on retries. Not part of the
+   * public API.
+   */
+  attempt?: number;
 }
 
 export interface ResolvedFetchOptions<
@@ -80,6 +120,10 @@ export interface ResolvedFetchOptions<
 export interface CreateFetchOptions {
   defaults?: FetchOptions;
   fetch?: Fetch;
+  /** Coordinator shared by every request made by this fetch instance. */
+  coordinator?: RequestCoordinator;
+  /** Default coordinator options used when no shared instance is provided. */
+  coordinatorOptions?: CoordinatorOptions;
 }
 
 export type GlobalOptions = Pick<
@@ -96,6 +140,10 @@ export interface FetchContext<T = any, R extends ResponseType = ResponseType> {
   options: ResolvedFetchOptions<R>;
   response?: FetchResponse<T>;
   error?: Error;
+  /** Stable identity of the resolved request, used by the coordinator. */
+  requestKey?: string;
+  /** Current attempt number; 0 is the initial request. */
+  attempt?: number;
 }
 
 type MaybePromise<T> = T | Promise<T>;

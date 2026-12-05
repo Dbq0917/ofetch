@@ -1,6 +1,7 @@
 import type { Readable } from "node:stream";
 import { withBase, withQuery } from "./utils.url.ts";
 import { createFetchError } from "./error.ts";
+import { buildRequestKey, RequestCoordinator } from "./coordination/index.ts";
 import {
   isPayloadMethod,
   isJSONSerializable,
@@ -35,6 +36,17 @@ const nullBodyResponses = new Set([101, 204, 205, 304]);
 
 export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
   const { fetch = globalThis.fetch } = globalOptions;
+  const sharedCoordinator =
+    globalOptions.coordinator ??
+    (globalOptions.coordinatorOptions
+      ? new RequestCoordinator(globalOptions.coordinatorOptions)
+      : undefined);
+
+  function resolveCoordinator(
+    options: FetchOptions
+  ): RequestCoordinator | undefined {
+    return options.coordinator ?? sharedCoordinator;
+  }
 
   async function onError(context: FetchContext): Promise<FetchResponse<any>> {
     // Is Abort
@@ -61,10 +73,24 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
           ? context.options.retryStatusCodes.includes(responseCode)
           : retryStatusCodes.has(responseCode))
       ) {
-        const retryDelay =
-          typeof context.options.retryDelay === "function"
-            ? context.options.retryDelay(context)
-            : context.options.retryDelay || 0;
+        let retryDelay: number;
+        if (typeof context.options.retryDelay === "function") {
+          retryDelay = context.options.retryDelay(context);
+        } else if (typeof context.options.retryDelay === "number") {
+          retryDelay = context.options.retryDelay;
+        } else {
+          // Jittered exponential backoff, resuming any step persisted
+          // before a reload. Falls back to the old zero-delay behaviour.
+          const baseCoordinator = resolveCoordinator(context.options);
+          const coordinator =
+            baseCoordinator && context.options.backoff
+              ? baseCoordinator.withOverrides(context.options.backoff)
+              : baseCoordinator;
+          const requestKey = context.requestKey || String(context.request);
+          retryDelay = coordinator
+            ? (await coordinator.nextRetryDelay(requestKey)).delayMs
+            : 0;
+        }
         if (retryDelay > 0) {
           await new Promise((resolve) => setTimeout(resolve, retryDelay));
         }
@@ -72,6 +98,7 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
         return $fetchRaw(context.request, {
           ...context.options,
           retry: retries - 1,
+          attempt: (context.attempt ?? 0) + 1,
         });
       }
     }
@@ -100,6 +127,7 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
       ),
       response: undefined,
       error: undefined,
+      attempt: _options.attempt ?? 0,
     };
 
     // Uppercase method name
@@ -177,83 +205,164 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
         : AbortSignal.timeout(context.options.timeout);
     }
 
-    try {
-      context.response = await fetch(
-        context.request,
-        context.options as RequestInit
-      );
-    } catch (error) {
-      context.error = error as Error;
-      if (context.options.onRequestError) {
+    const coordinator = resolveCoordinator(context.options);
+    const method = context.options.method || "GET";
+    context.requestKey = buildRequestKey({
+      request: context.request,
+      method,
+      body: context.options.body,
+      headers: context.options.headers,
+    });
+
+    const hasPerRequestCoordinationOptions =
+      context.options.dedupe !== undefined ||
+      context.options.dedupeMethods !== undefined ||
+      context.options.cacheTtlMs !== undefined ||
+      context.options.backoff !== undefined;
+    const effectiveCoordinator =
+      coordinator && hasPerRequestCoordinationOptions
+        ? coordinator.withOverrides({
+            dedupe: context.options.dedupe,
+            dedupeMethods: context.options.dedupeMethods,
+            cacheTtlMs: context.options.cacheTtlMs,
+            ...context.options.backoff,
+          })
+        : coordinator;
+
+    const executeRequest = async (): Promise<FetchResponse<any>> => {
+      try {
+        context.response = await fetch(
+          context.request,
+          context.options as RequestInit
+        );
+      } catch (error) {
+        context.error = error as Error;
+        if (context.options.onRequestError) {
+          await callHooks(
+            context as FetchContext & { error: Error },
+            context.options.onRequestError
+          );
+        }
+        return await onError(context);
+      } finally {
+        if (abortTimeout) {
+          clearTimeout(abortTimeout);
+        }
+      }
+
+      const hasBody =
+        (context.response.body ||
+          // https://github.com/unjs/ofetch/issues/324
+          // https://github.com/unjs/ofetch/issues/294
+          // https://github.com/JakeChampion/fetch/issues/1454
+          (context.response as any)._bodyInit) &&
+        !nullBodyResponses.has(context.response.status) &&
+        context.options.method !== "HEAD";
+      if (hasBody) {
+        const responseType =
+          (context.options.parseResponse
+            ? "json"
+            : context.options.responseType) ||
+          detectResponseType(
+            context.response.headers.get("content-type") || ""
+          );
+
+        switch (responseType) {
+          case "json": {
+            const data = await context.response.text();
+            if (data) {
+              const parseFunction = context.options.parseResponse || JSON.parse;
+              context.response._data = parseFunction(data);
+            }
+            break;
+          }
+          case "stream": {
+            context.response._data =
+              context.response.body || (context.response as any)._bodyInit; // (see refs above)
+            break;
+          }
+          default: {
+            context.response._data = await context.response[responseType]();
+          }
+        }
+      }
+
+      if (context.options.onResponse) {
         await callHooks(
-          context as FetchContext & { error: Error },
-          context.options.onRequestError
+          context as FetchContext & { response: FetchResponse<any> },
+          context.options.onResponse
         );
       }
-      return await onError(context);
-    } finally {
-      if (abortTimeout) {
-        clearTimeout(abortTimeout);
+
+      if (
+        !context.options.ignoreResponseError &&
+        context.response.status >= 400 &&
+        context.response.status < 600
+      ) {
+        if (context.options.onResponseError) {
+          await callHooks(
+            context as FetchContext & { response: FetchResponse<any> },
+            context.options.onResponseError
+          );
+        }
+        return await onError(context);
       }
-    }
 
-    const hasBody =
-      (context.response.body ||
-        // https://github.com/unjs/ofetch/issues/324
-        // https://github.com/unjs/ofetch/issues/294
-        // https://github.com/JakeChampion/fetch/issues/1454
-        (context.response as any)._bodyInit) &&
-      !nullBodyResponses.has(context.response.status) &&
-      context.options.method !== "HEAD";
-    if (hasBody) {
-      const responseType =
-        (context.options.parseResponse
-          ? "json"
-          : context.options.responseType) ||
-        detectResponseType(context.response.headers.get("content-type") || "");
+      return context.response;
+    };
 
-      switch (responseType) {
-        case "json": {
-          const data = await context.response.text();
-          if (data) {
-            const parseFunction = context.options.parseResponse || JSON.parse;
-            context.response._data = parseFunction(data);
+    if (
+      effectiveCoordinator &&
+      (context.options.dedupe ?? effectiveCoordinator.dedupeOptions.dedupe) ===
+        true &&
+      effectiveCoordinator.canDedupe(method)
+    ) {
+      const shared = await effectiveCoordinator.run(
+        context.requestKey,
+        method,
+        async () => {
+          const response = await executeRequest();
+          const headerRecord: Record<string, string> = {};
+          for (const [key, value] of response.headers.entries()) {
+            headerRecord[key] = value;
           }
-          break;
+          return {
+            status: response.status,
+            statusText: response.statusText,
+            headers: headerRecord,
+            data: response._data,
+          };
         }
-        case "stream": {
-          context.response._data =
-            context.response.body || (context.response as any)._bodyInit; // (see refs above)
-          break;
-        }
-        default: {
-          context.response._data = await context.response[responseType]();
-        }
-      }
-    }
-
-    if (context.options.onResponse) {
-      await callHooks(
-        context as FetchContext & { response: FetchResponse<any> },
-        context.options.onResponse
       );
+
+      if (shared.joined || shared.servedFromCache) {
+        // Follower: rebuild a Response-like object from the shared result so
+        // callers keep the same shape as a direct call.
+        context.response = new Response(
+          // eslint-disable-next-line unicorn/no-null -- Response requires null for an empty body
+          shared.data === undefined ? null : JSON.stringify(shared.data),
+          {
+            status: shared.status,
+            statusText: shared.statusText,
+            headers: shared.headers,
+          }
+        ) as FetchResponse<any>;
+        context.response._data = shared.data;
+      }
+    } else {
+      await executeRequest();
     }
 
     if (
-      !context.options.ignoreResponseError &&
-      context.response.status >= 400 &&
-      context.response.status < 600
+      effectiveCoordinator &&
+      context.response &&
+      context.response.status >= 200 &&
+      context.response.status < 300
     ) {
-      if (context.options.onResponseError) {
-        await callHooks(
-          context as FetchContext & { response: FetchResponse<any> },
-          context.options.onResponseError
-        );
-      }
-      return await onError(context);
+      effectiveCoordinator.succeed(context.requestKey);
     }
 
-    return context.response;
+    return context.response!;
   };
 
   const $fetch = async function $fetch(request, options) {

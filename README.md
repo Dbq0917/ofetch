@@ -126,6 +126,53 @@ await ofetch("http://google.com/404", {
 });
 ```
 
+## ✔️ Coordinated Retries and Deduplication
+
+For polling-heavy internal tools, a plain retry loop is not enough: every tab
+fires the same request, crashed pages leave work stranded, reloads restart the
+backoff from zero, and synchronized retries re-collide on the backend.
+
+Pass a shared `RequestCoordinator` to replace that ad-hoc judgement with four
+coordinated guarantees.
+
+- **Single-flight dedupe** — identical concurrent requests share one network
+  call; followers join the in-flight response instead of sending duplicates.
+- **Crash-safe locks** — cross-tab mutual exclusion uses the Web Locks API
+  (released automatically when a tab dies) with a renewing lease-lock fallback
+  whose TTL reclaims a crashed owner's key, so nothing is pinned forever.
+- **Persistent backoff** — the current retry step is stored (localStorage by
+  default) and resumed after a reload instead of restarting at the first step.
+- **Jittered exponential delay** — full jitter spreads retries of several
+  machines across the delay window so the next wave does not synchronize.
+
+```ts
+import { createFetch, RequestCoordinator } from "ofetch";
+
+const coordinator = new RequestCoordinator({
+  dedupe: true, // merge identical concurrent requests (safe methods by default)
+  cacheTtlMs: 2000, // share a fresh success with late followers / other tabs
+  baseDelayMs: 200,
+  maxDelayMs: 30_000,
+  factor: 2,
+  jitter: "full", // "full" (default) | "equal" | "none"
+});
+
+const api = createFetch({ coordinator, defaults: { retry: 3 } });
+
+// Only one of these reaches the network; all three resolve the same data.
+const [a, b, c] = await Promise.all([
+  api("/dashboard/summary"),
+  api("/dashboard/summary"),
+  api("/dashboard/summary"),
+]);
+```
+
+Dedupe is opt-in and limited to safe methods (`GET`/`HEAD`/`OPTIONS`) unless
+you extend `dedupeMethods`. An explicit `retryDelay` always takes precedence
+over the coordinator's backoff, and without a coordinator behaviour is
+unchanged. Every primitive (storage, locks, cache, clock) is injectable via the
+constructor options for testing or custom runtimes.
+
 ## ✔️ Timeout
 
 You can specify `timeout` in milliseconds to automatically abort a request after a timeout (default is disabled).
